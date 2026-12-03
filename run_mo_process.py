@@ -430,6 +430,55 @@ def kill_pendo(page: Page):
 
 # ------------------------------ MOR steps ----------------------------------
 
+def _ensure_mor_link_routeable(page: Page) -> None:
+    # ResMan bug: on some leases #MoveOutReconciliationLink is rendered with a
+    # data-href missing the leading "#" (e.g. "/Transactions/MoveOutReconciliation?...").
+    # The subsequent jQuery `.trigger('click')` is then a no-op — no SPA route
+    # fires and the wait for #MoveOutReconciliationDate times out at 30s. Cycling
+    # through the lease's co-residents re-renders the link with a valid "#/..." href.
+    if page.evaluate(
+        r"""() => {
+          const a = document.querySelector('#MoveOutReconciliationLink');
+          return !!a && (a.getAttribute('data-href') || '').startsWith('#');
+        }"""
+    ):
+        return
+    others = page.evaluate(
+        r"""() => Array.from(document.querySelectorAll('#ResidentList .resident-button label'))
+                      .filter(b => !b.classList.contains('ui-state-active'))
+                      .map(b => (b.innerText || '').trim())"""
+    )
+    for name in others:
+        clicked = page.evaluate(
+            r"""(n) => {
+              const b = Array.from(document.querySelectorAll('#ResidentList .resident-button label'))
+                            .find(x => (x.innerText || '').trim() === n);
+              if (!b) return false;
+              b.click();
+              return true;
+            }""",
+            name,
+        )
+        if not clicked:
+            continue
+        try:
+            page.wait_for_function(
+                r"""() => {
+                  const a = document.querySelector('#MoveOutReconciliationLink');
+                  return !!a && (a.getAttribute('data-href') || '').startsWith('#');
+                }""",
+                timeout=5000,
+            )
+            log(f"MOR link route fixed after switching to co-resident '{name}'.")
+            return
+        except PWTimeout:
+            continue
+    raise RuntimeError(
+        "MOR link data-href never got a '#/' SPA prefix, even after cycling "
+        "all co-residents on this lease."
+    )
+
+
 def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | None = None) -> dict:
     """Navigate to the resident detail and click the visible Move Out Rec. link.
 
@@ -445,6 +494,7 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
         timeout=30000,
     )
     log("Resident detail loaded; capturing property signals + clicking Move Out Rec.")
+    _ensure_mor_link_routeable(page)
 
     # IMPORTANT: prefer #MoveOutReconciliationLink over #MoveOutReconciliationOpenLink.
     # OpenLink appears first in DOM (comma-list selectors grab it) and its
