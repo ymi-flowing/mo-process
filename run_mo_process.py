@@ -313,6 +313,29 @@ def safe_slug(name):
 
 # ------------------------------ ResMan login -------------------------------
 
+def _screenshot_on_failure(page, label: str, fn, *args, **kwargs):
+    """Call `fn(*args, **kwargs)`; on any exception, dump a full-page screenshot
+    to mo-debug/<label>-<ts>.png for post-mortem, then re-raise unchanged.
+
+    CI failures on timeouts give us a one-line traceback and nothing else —
+    a screenshot of what ResMan actually rendered is the only reliable signal
+    for distinguishing SPA slowness from a genuinely broken MOR page.
+    """
+    try:
+        return fn(*args, **kwargs)
+    except Exception:
+        try:
+            debug_dir = HERE / "mo-debug"
+            debug_dir.mkdir(exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            path = debug_dir / f"{label}-{ts}.png"
+            page.screenshot(path=str(path), full_page=True)
+            log(f"Forensic screenshot on {label} failure: {path} (url={page.url})")
+        except Exception as inner:
+            log(f"Could not capture forensic screenshot for {label}: {inner}")
+        raise
+
+
 def login(page: Page):
     page.goto(LOGIN_URL, wait_until="domcontentloaded")
     log(f"Login user: {USERNAME!r}")
@@ -329,7 +352,7 @@ def login(page: Page):
     page.wait_for_function(
         r"""() => /^https:\/\/sns\.myresman\.com\/#\//.test(location.href)
                   && !/Account\/Login/i.test(location.href)""",
-        timeout=45000,
+        timeout=60000,
     )
     kill_pendo(page)
 
@@ -491,7 +514,7 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
     # Wait for the sidebar's Move Out Rec. anchor to render.
     page.wait_for_function(
         "() => !!document.querySelector('#MoveOutReconciliationLink')",
-        timeout=30000,
+        timeout=60000,
     )
     log("Resident detail loaded; capturing property signals + clicking Move Out Rec.")
     _ensure_mor_link_routeable(page)
@@ -543,7 +566,7 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
     # Wait for the MOR page to render its Move-out rec. date input.
     page.wait_for_function(
         "() => !!document.getElementById('MoveOutReconciliationDate')",
-        timeout=30000,
+        timeout=60000,
     )
     return info
 
@@ -2144,7 +2167,7 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
         install_pendo_killer(context)
         page = context.new_page()
 
-        login(page)
+        _screenshot_on_failure(page, "login", login, page)
 
         if resume:
             # Resume mode: MOR is already approved. Skip MOR click, charges,
@@ -2153,7 +2176,10 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             # and fall through to Docupost / cert / API upload / email.
             mor_info = read_lease_scope_for_resume(page, lease_url, known_property_names=list(PROPERTIES.keys()))
         else:
-            mor_info = open_move_out_rec(page, lease_url, known_property_names=list(PROPERTIES.keys()))
+            mor_info = _screenshot_on_failure(
+                page, "open_mor",
+                open_move_out_rec, page, lease_url, known_property_names=list(PROPERTIES.keys()),
+            )
 
         # Resolve which property this resident belongs to (drives Claim Form
         # return address + email, Docupost sender, and result.resident.property).
