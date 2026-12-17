@@ -527,6 +527,12 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
     # Everything (read + click) happens in ONE evaluate so the sidebar
     # cannot re-render between reading the attributes and triggering the
     # click — that race crashed run 40351242619.
+    #
+    # Idempotency guard: if the sidebar already shows 'Move Out Rec (Complete)',
+    # the MOR is approved and re-clicking + re-adding charges would double-post
+    # (burned on Robert Deal C043 2026-12-16: run 49913165795 approved, failed
+    # on Comm Log verify, retry 49918491474 re-posted $3,050). Short-circuit —
+    # the caller flips to a skip-approve path.
     result = page.evaluate(
         r"""(known) => {
           const a = document.querySelector('#MoveOutReconciliationLink');
@@ -539,13 +545,15 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
           for (const name of (known || [])) {
             if (name && text.includes(name)) nameMatches.push(name);
           }
-          window.jQuery(a).trigger('click');
+          const alreadyApproved = text.includes('Move Out Rec (Complete)');
+          if (!alreadyApproved) window.jQuery(a).trigger('click');
           return {
             ok: true,
             dataHref: href,
             oid: oidMatch ? oidMatch[1] : null,
             proid: proidMatch ? proidMatch[1] : null,
             nameMatches,
+            alreadyApproved,
           };
         }""",
         known_property_names or [],
@@ -562,7 +570,11 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
             "proid": result["proid"],
             "nameMatches": result["nameMatches"],
         },
+        "alreadyApproved": result.get("alreadyApproved", False),
     }
+    if info["alreadyApproved"]:
+        log("MOR already approved — skipping click (idempotent re-run).")
+        return info
     # Wait for the MOR page to render its Move-out rec. date input.
     page.wait_for_function(
         "() => !!document.getElementById('MoveOutReconciliationDate')",
@@ -2181,6 +2193,14 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
                 open_move_out_rec, page, lease_url, known_property_names=list(PROPERTIES.keys()),
             )
 
+        # Auto-detect already-approved MOR (e.g. CI retry after a prior run
+        # approved but failed downstream). Flip to a skip-approve path that
+        # still regenerates the Claim Form + merged PDF from live ResMan
+        # data (unlike --resume which expects them on disk). Caveat emptor:
+        # we're still on the resident detail page here (no click fired), not
+        # the MOR edit page.
+        already_approved = bool(mor_info.get("alreadyApproved"))
+
         # Resolve which property this resident belongs to (drives Claim Form
         # return address + email, Docupost sender, and result.resident.property).
         prop_name, prop_cfg, prop_signals = resolve_property(payload, mor_info["propertySignals"])
@@ -2196,7 +2216,7 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
         fas_path = None
         combined = None
 
-        if not resume:
+        if not resume and not already_approved:
             mor_date = pick_effective_mor_date(mor_date, page)
             result["mor"]["date"] = mor_date
             fill_mor_date(page, mor_date)
@@ -2214,6 +2234,21 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
 
             approve_mor(page)
             result["mor"]["status"] = "Complete"
+        elif already_approved:
+            # MOR was approved on a prior run; skip Add Charges + Approve to
+            # avoid double-posting. We're still on the resident detail page
+            # (no click fired in open_move_out_rec). FAS PDF already lives
+            # in ResMan Documents from the first run — download_fas_pdf
+            # below finds it; Claim Form regenerates deterministically.
+            if charges:
+                log(
+                    f"MOR already approved on a prior run — ignoring {len(charges)} "
+                    f"charge(s) in payload to avoid double-posting."
+                )
+            result["mor"]["status"] = "Complete (already approved — auto-detected)"
+            if not mor_date:
+                mor_date = today_str()
+                result["mor"]["date"] = mor_date
         else:
             result["mor"]["status"] = "Complete (resume)"
             if not mor_date:
@@ -2249,13 +2284,22 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
         result["mor"]["forwardingAddress"] = fwd
 
         if not resume:
+            # When MOR was already approved on a prior run (auto-detected),
+            # we DON'T have live totals from capture_mor_totals or the actual
+            # charges from the MOR edit page. Pass charges=[] + totals=None so
+            # the Claim Form regenerates with just the resident/property header
+            # — residents already received the full packet (with real numbers)
+            # from the first run; this retry exists only to satisfy downstream
+            # steps that failed before (email / cert / upload).
+            cf_charges = [] if already_approved else charges
+            cf_totals  = None if already_approved else result["mor"]["totals"]
             claim_form_path = generate_claim_form(
                 out_dir=out_dir,
                 resident_name=resident_name,
                 date_str=datetime.now().strftime("%m/%d/%Y"),
                 forwarding=fwd,
-                totals=result["mor"]["totals"],
-                charges=charges,
+                totals=cf_totals,
+                charges=cf_charges,
                 property_config=prop_cfg,
             )
             result["docs"]["claimForm"] = str(claim_form_path)
@@ -2282,14 +2326,22 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             # would ship the claim-form docx alone (run 36573610847,
             # 2026-09-29 shipped a partial packet to Tracy Agenor). Halt
             # loudly so a human can intervene.
+            #
+            # Exception: on auto-detected already-approved retries we skip
+            # Docupost by default (prior run most likely already mailed), so
+            # a missing FAS/combined isn't a Docupost-safety issue there.
+            # The email step below still needs `combined` to attach, so it
+            # will fail loudly on its own if missing.
             _dp_enabled = (payload.get("docupost") or {}).get("enabled") is not False
-            if _dp_enabled and not fas_path:
+            _dp_force = (payload.get("docupost") or {}).get("forceOnResume") is True
+            _dp_gate = _dp_enabled and (not already_approved or _dp_force)
+            if _dp_gate and not fas_path:
                 raise RuntimeError(
                     "Docupost is enabled but the Final Account Statement PDF "
                     "was not found on the resident's Documents tab within 30s. "
                     "Refusing to send a partial packet — resolve manually."
                 )
-            if _dp_enabled and fas_path and not combined:
+            if _dp_gate and fas_path and not combined:
                 raise RuntimeError(
                     "Docupost is enabled but the merged Claim Form + FAS PDF "
                     "could not be produced (docx→PDF conversion failed). "
@@ -2329,7 +2381,21 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
         dp_cfg = payload.get("docupost") or {}
         dp_enabled = dp_cfg.get("enabled") is not False
         existing_letter_id = dp_cfg.get("letterId")
-        if existing_letter_id:
+        # On auto-detected already-approved retries, Docupost most likely already
+        # mailed the letter on the prior run (Docupost runs BEFORE email — the
+        # common failure point). Re-sending costs $12 + delivers a duplicate
+        # certified letter. Default: skip. Operator can force a resend by
+        # passing docupost.forceOnResume=true (set this when the prior run
+        # failed BEFORE Docupost — rare).
+        if already_approved and dp_enabled and not existing_letter_id and not dp_cfg.get("forceOnResume"):
+            log(
+                "Already approved — skipping Docupost sendletter to prevent duplicate "
+                "certified mail. If the prior run failed BEFORE Docupost, re-run with "
+                "docupost.forceOnResume=true (or pass docupost.letterId to reuse an "
+                "existing letter)."
+            )
+            result["docupost"] = {"skipped": "already_approved_no_letterid"}
+        elif existing_letter_id:
             log(f"Docupost sendletter skipped: reusing existing letterId={existing_letter_id}")
             result["docupost"] = {"letterId": existing_letter_id, "reused": True}
         elif dp_enabled and combined:
