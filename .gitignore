@@ -12,6 +12,9 @@ out_test/
 result.json
 send_result.json
 verify_result.json
+*-result.json
+payload.json
+payload.*.json
 
 # Python
 __pycache__/
