@@ -502,7 +502,12 @@ def _ensure_mor_link_routeable(page: Page) -> None:
     )
 
 
-def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | None = None) -> dict:
+def open_move_out_rec(
+    page: Page,
+    lease_url: str,
+    known_property_names: list | None = None,
+    reopen_if_complete: bool = False,
+) -> dict:
     """Navigate to the resident detail and click the visible Move Out Rec. link.
 
     Also captures property signals (proid + name matches) from the resident
@@ -533,8 +538,12 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
     # (burned on Robert Deal C043 2026-12-16: run 49913165795 approved, failed
     # on Comm Log verify, retry 49918491474 re-posted $3,050). Short-circuit —
     # the caller flips to a skip-approve path.
+    #
+    # Exception (reopen_if_complete=True): $0-charge payloads have nothing to
+    # double-post, so we click into the approved MOR anyway and re-Approve —
+    # that's how ResMan re-reconciles the deposit after ledger corrections.
     result = page.evaluate(
-        r"""(known) => {
+        r"""([known, reopen]) => {
           const a = document.querySelector('#MoveOutReconciliationLink');
           if (!a) return { ok: false };
           const href = a.getAttribute('data-href') || a.getAttribute('href') || '';
@@ -546,7 +555,7 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
             if (name && text.includes(name)) nameMatches.push(name);
           }
           const alreadyApproved = text.includes('Move Out Rec (Complete)');
-          if (!alreadyApproved) window.jQuery(a).trigger('click');
+          if (!alreadyApproved || reopen) window.jQuery(a).trigger('click');
           return {
             ok: true,
             dataHref: href,
@@ -556,7 +565,7 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
             alreadyApproved,
           };
         }""",
-        known_property_names or [],
+        [known_property_names or [], bool(reopen_if_complete)],
     )
     if not result.get("ok"):
         raise RuntimeError(
@@ -572,7 +581,9 @@ def open_move_out_rec(page: Page, lease_url: str, known_property_names: list | N
         },
         "alreadyApproved": result.get("alreadyApproved", False),
     }
-    if info["alreadyApproved"]:
+    if info["alreadyApproved"] and reopen_if_complete:
+        log("MOR already approved — $0 charges, re-opening to re-Approve (re-reconcile deposit).")
+    elif info["alreadyApproved"]:
         log("MOR already approved — skipping click (idempotent re-run).")
         return info
     # Wait for the MOR page to render its Move-out rec. date input.
@@ -1005,6 +1016,8 @@ def generate_claim_form(
     #   total_charges     = move-out charges + prior owed balance (positive part only)
     #   landlord→resident = refund back to resident (deposit refund + payment refund)
     #   resident→landlord = balance still owed after applying deposit
+    # totals is None on the already-approved guard path (no MOR page visit).
+    totals = totals or {}
     sec_deposit = parse_money(
         totals.get("depositsAvailableTotal")
         or totals.get("availableDepositApplied")
@@ -2191,6 +2204,7 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             mor_info = _screenshot_on_failure(
                 page, "open_mor",
                 open_move_out_rec, page, lease_url, known_property_names=list(PROPERTIES.keys()),
+                reopen_if_complete=not charges,
             )
 
         # Auto-detect already-approved MOR (e.g. CI retry after a prior run
@@ -2199,7 +2213,14 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
         # data (unlike --resume which expects them on disk). Caveat emptor:
         # we're still on the resident detail page here (no click fired), not
         # the MOR edit page.
-        already_approved = bool(mor_info.get("alreadyApproved"))
+        #
+        # Only a guard when the payload has charges (double-post risk). With
+        # $0 charges we re-opened the MOR above and run the normal full flow:
+        # re-Approve, live totals, new FAS, Docupost, upload, email.
+        reapproving = bool(mor_info.get("alreadyApproved")) and not charges
+        already_approved = bool(mor_info.get("alreadyApproved")) and bool(charges)
+        if reapproving:
+            result["mor"]["reapproved"] = True
 
         # Resolve which property this resident belongs to (drives Claim Form
         # return address + email, Docupost sender, and result.resident.property).
