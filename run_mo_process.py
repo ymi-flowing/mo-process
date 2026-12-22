@@ -2221,6 +2221,14 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
         already_approved = bool(mor_info.get("alreadyApproved")) and bool(charges)
         if reapproving:
             result["mor"]["reapproved"] = True
+        if already_approved:
+            # Hard stop: approved MOR + charges in payload means a re-run would
+            # double-post to the ledger. Operator must decide manually.
+            raise RuntimeError(
+                f"MOR is already approved and the payload has {len(charges)} charge(s) — "
+                "stopping to avoid double-posting charges. Re-run with $0 charges "
+                "(charges: []) to re-Approve, or fix the MOR in ResMan manually."
+            )
 
         # Resolve which property this resident belongs to (drives Claim Form
         # return address + email, Docupost sender, and result.resident.property).
