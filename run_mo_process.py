@@ -1099,12 +1099,25 @@ def generate_claim_form(
 
 # ----------------------------- Documents I/O -------------------------------
 
-def download_fas_pdf(page: Page, out_dir: Path, resident_name: str, date_str: str) -> Path | None:
-    """Find the auto-generated Final Account Statement <date>.pdf and save it locally.
+def download_fas_pdf(page: Page, out_dir: Path, resident_name: str, date_str: str,
+                     require_today: bool = False) -> Path | None:
+    """Find the newest auto-generated Final Account Statement PDF and save it locally.
 
     ResMan generates the FAS asynchronously after MOR Approve; a single
     look raced the async render on run 36573610847 (2026-09-29) and
-    returned a silent None. We now poll every 2s for up to 30s.
+    returned a silent None. We poll every 2s.
+
+    A re-approved MOR leaves one FAS per Approve on the Documents tab
+    (e.g. "Final Account Statement 12-14-26.pdf" and "... 12-21-26.pdf").
+    Run 50794183051 (67D1, 2026-12-21) took the first match, the old
+    12/14 FAS, and mailed it as the revised packet. We now read every FAS
+    row and pick the one with the newest attached Date (the M/D/YYYY
+    column; ResMan shows no time). Ties on the same day go to the row
+    listed last, as the list runs oldest to newest.
+
+    require_today: on a re-approve run, wait (up to 60s) for a FAS
+    attached today and return None if none appears, rather than fall
+    back to an older statement.
     """
     # Expand Documents accordion.
     page.evaluate(
@@ -1114,30 +1127,55 @@ def download_fas_pdf(page: Page, out_dir: Path, resident_name: str, date_str: st
           h?.click();
         }"""
     )
+    today = datetime.now().date()
+
+    def _row_date(r: dict):
+        m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", r.get("rowText") or "")
+        if m:
+            return datetime(int(m[3]), int(m[1]), int(m[2])).date()
+        m = re.search(r"(\d{1,2})-(\d{1,2})-(\d{2,4})", r.get("name") or "")
+        if m:
+            y = int(m[3]); y = y + 2000 if y < 100 else y
+            return datetime(y, int(m[1]), int(m[2])).date()
+        return None
+
     info = None
-    remaining_ms = 30_000
+    remaining_ms = 60_000 if require_today else 30_000
     attempt = 0
     while remaining_ms > 0:
         attempt += 1
         page.wait_for_timeout(2000)
         remaining_ms -= 2000
-        info = page.evaluate(
-            r"""() => {
-              const el = Array.from(document.querySelectorAll('.document-name'))
-                .find(x => x.textContent.trim().toLowerCase().includes('final account statement'));
-              if (!el) return null;
-              const row = el.closest('.document-row-grid');
-              const dl  = row?.querySelector('a[href*="/Documents/Download"]');
-              return { name: el.textContent.trim(), href: dl?.getAttribute('href') };
-            }"""
-        )
-        if info and info.get("href"):
-            break
+        rows = page.evaluate(
+            r"""() => Array.from(document.querySelectorAll('.document-name'))
+                .filter(x => x.textContent.trim().toLowerCase().includes('final account statement'))
+                .map((el, i) => {
+                  const row = el.closest('.document-row-grid');
+                  const dl  = row?.querySelector('a[href*="/Documents/Download"]');
+                  return { idx: i, name: el.textContent.trim(), href: dl?.getAttribute('href'),
+                           rowText: row?.innerText || '' };
+                })"""
+        ) or []
+        rows = [r for r in rows if r.get("href")]
+        for r in rows:
+            r["date"] = _row_date(r)
+        if rows:
+            newest = max(rows, key=lambda r: (r["date"] or datetime.min.date(), r["idx"]))
+            if not require_today or newest["date"] == today:
+                info = newest
+                if len(rows) > 1:
+                    log(f"Found {len(rows)} FAS PDFs: " + ", ".join(f"{r['name']} ({r['date']})" for r in rows)
+                        + f"; using newest: {newest['name']}")
+                break
         if attempt == 1 or attempt % 5 == 0:
-            log(f"FAS PDF not on Documents tab yet (attempt {attempt}); polling…")
+            msg = "FAS PDF dated today" if require_today else "FAS PDF"
+            log(f"{msg} not on Documents tab yet (attempt {attempt}); polling…")
 
-    if not info or not info.get("href"):
-        log("Final Account Statement PDF not found on Documents tab after 30s polling.")
+    if not info:
+        if require_today:
+            log("No Final Account Statement attached today after 60s; refusing to use an older FAS for revised docs.")
+        else:
+            log("Final Account Statement PDF not found on Documents tab after 30s polling.")
         return None
 
     log(f"Downloading FAS PDF: {info['name']}")
@@ -2333,7 +2371,8 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             )
             result["docs"]["claimForm"] = str(claim_form_path)
 
-            fas_path = download_fas_pdf(page, out_dir, resident_name, mor_date)
+            fas_path = download_fas_pdf(page, out_dir, resident_name, mor_date,
+                                        require_today=bool(result["mor"].get("reapproved")))
             result["docs"]["fasPdf"] = str(fas_path) if fas_path else None
 
             # Merge Claim Form + FAS into one PDF *before* uploading. We upload
