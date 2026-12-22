@@ -1,0 +1,15 @@
+{
+  "leaseUrl": "https://sns.myresman.com/#/Residents/Detail/90b11651-13e8-4f0e-a8b6-ee98b0705341",
+  "morDate": "9/18/2026",
+  "email": {
+    "enabled": false
+  },
+  "docupost": {
+    "enabled": true,
+    "class":        "usps_first_class",
+    "servicelevel": "certified",
+    "color":        false,
+    "doublesided":  false
+  },
+  "outputDir": "out"
+}

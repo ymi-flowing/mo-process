@@ -1,0 +1,10 @@
+{
+  "leaseUrl": "https://sns.myresman.com/#/Residents/Detail/f89736da-6ea0-47a4-bdbb-1e2f5c6d783e",
+  "charges": [],
+  "email": {
+    "enabled": true,
+    "from": "property",
+    "template": "***MO Docs Email"
+  },
+  "outputDir": "out"
+}

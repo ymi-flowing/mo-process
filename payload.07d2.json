@@ -1,0 +1,12 @@
+{
+  "leaseUrl": "https://sns.myresman.com/#/Residents/Detail/ce92ba0e-1b2a-4b99-b743-c510d23e730f",
+  "charges": [
+    {"description": "AC Filter (if not on Work Order)", "amount": 80,  "category": "Cleaning/Damage Charges"},
+    {"description": "Paint",                             "amount": 450, "category": "Cleaning/Damage Charges"},
+    {"description": "stove cleaning",                    "amount": 50,  "category": "Cleaning/Damage Charges"},
+    {"description": "Carpet cleaning- stains",           "amount": 250, "category": "Cleaning/Damage Charges"},
+    {"description": "lock change",                       "amount": 50,  "category": "Cleaning/Damage Charges"}
+  ],
+  "email": {"enabled": true, "from": "property", "template": "***MO Docs Email"},
+  "outputDir": "out"
+}

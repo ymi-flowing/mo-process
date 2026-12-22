@@ -1,0 +1,13 @@
+{
+  "leaseUrl": "https://sns.myresman.com/#/Residents/Detail/7b3b0478-ea83-45d5-bb98-6370b60f748a",
+  "morDate": "9/30/2026",
+  "charges": [
+    { "description": "Appliances Cleaning", "amount": 50, "category": "Cleaning/Damage Charges" }
+  ],
+  "email": {
+    "enabled": true,
+    "from": "property",
+    "template": "***MO Docs Email"
+  },
+  "outputDir": "out"
+}

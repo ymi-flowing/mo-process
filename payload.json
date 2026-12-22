@@ -1,0 +1,23 @@
+{
+  "leaseUrl": "https://sns.myresman.com/#/Residents/Detail/00487aef-91b7-4355-85b8-2685b4e1c8d6",
+  "charges": [
+    { "description": "Paint",               "amount": 1000 },
+    { "description": "Vinyl Repairs",       "amount": 200  },
+    { "description": "Basic Unit Cleaning", "amount": 165  },
+    { "description": "Appliances Cleaning", "amount": 100  }
+  ],
+  "morDate": null,
+  "email": {
+    "enabled": true,
+    "from": "property",
+    "template": "***MO Docs Email"
+  },
+  "docupost": {
+    "enabled": true,
+    "class":        "usps_first_class",
+    "servicelevel": "certified",
+    "color":        false,
+    "doublesided":  false
+  },
+  "outputDir": "out"
+}

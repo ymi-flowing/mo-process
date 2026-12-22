@@ -1,0 +1,97 @@
+{
+  "status": "parked",
+  "startedAt": "2026-10-08T13:52:17Z",
+  "endedAt": "2026-10-08T13:53:41Z",
+  "durationSeconds": 84,
+  "resident": {
+    "name": "Jessica Brown",
+    "unit": "C181",
+    "property": "The Villas at Ortega",
+    "leaseUrl": "https://sns.myresman.com/#/Residents/Detail/90b11651-13e8-4f0e-a8b6-ee98b0705341",
+    "email": "wvgal90@gmail.com"
+  },
+  "mor": {
+    "date": "9/18/2026",
+    "status": "Complete (resume)",
+    "charges": [],
+    "totals": null,
+    "forwardingAddress": {
+      "street": "5121 Catoma Street C181",
+      "unitNo": null,
+      "city": "Jacksonville",
+      "state": "FL",
+      "zip": "32210",
+      "county": null
+    },
+    "forwardingSource": "unit"
+  },
+  "docs": {
+    "claimForm": null,
+    "fasPdf": null,
+    "combinedPdf": "out\\Move Out Docs - Unit C181.pdf",
+    "combinedPdfDocumentId": "f35c30f2-6482-496a-8922-41bb73543d19"
+  },
+  "email": {
+    "attempted": false,
+    "sent": false,
+    "to": null,
+    "from": "property",
+    "template": "***MO Docs Email",
+    "subject": null,
+    "attachedByResMan": null,
+    "commLogVerified": null,
+    "commLogRow": null
+  },
+  "docupost": {
+    "letterId": "1791467568985x859698016174656100",
+    "cost": 12.33,
+    "class": "usps_first_class",
+    "servicelevel": "certified",
+    "pdfUrl": "https://raw.githubusercontent.com/ymi-flowing/mo-process/main/examples/C181.pdf",
+    "certification": {
+      "uploaded": true,
+      "path": "out\\MO Docs - Mail Certification.png",
+      "documentId": "8eb42c66-cb41-434d-9da4-a6590369e92b",
+      "tracking": "92071902358909000045194096",
+      "error": null
+    }
+  },
+  "github": {
+    "repo": "ymi-flowing/mo-process",
+    "runUrl": null
+  },
+  "logs": [
+    "10:52:25 Login user: 'SNS_Assistant'",
+    "10:52:36 Resume: resident detail loaded; reading MOR link signals without clicking.",
+    "10:52:36 Resume: MOR link parsed \u2014 proid=87E6D232-BBD8-443B-BD43-8992C83AA58C oid=7A6D6FBC-C648-4F7E-95B8-D760BCF1AC21",
+    "10:52:36 Property signals: proid=87E6D232-BBD8-443B-BD43-8992C83AA58C nameMatches=['The Villas at Ortega']",
+    "10:52:36 Resolved property: 'The Villas at Ortega'",
+    "10:52:36 Resident: 'Jessica Brown' unit 'C181'",
+    "10:52:37 Forwarding blank or sentinel ('N/A') -> falling back to unit address.",
+    "10:52:40 Resume: using existing merged PDF: out\\Move Out Docs - Unit C181.pdf",
+    "10:52:43 Pushed to repo: examples/C181.pdf",
+    "10:52:49 Docupost queued letter_id=1791467568985x859698016174656100 cost=$12.33",
+    "10:52:49 Docupost: going to /login first (letter URL requires active session).",
+    "10:52:51 Docupost: login form detected; signing in.",
+    "10:52:53 Docupost: login succeeded (on /dashboard).",
+    "10:52:53 Docupost: navigating to letter 1791467568985x859698016174656100",
+    "10:53:36 Docupost tracking #: 92071902358909000045194096",
+    "10:53:37 Saved Docupost certification: out\\MO Docs - Mail Certification.png",
+    "10:53:39 ResMan upload OK: Move Out Docs - Unit C181.pdf \u2192 docID f35c30f2-6482-496a-8922-41bb73543d19 (path=/Move-Out Docs)",
+    "10:53:40 ResMan upload OK: MO Docs - Mail Certification.png \u2192 docID 8eb42c66-cb41-434d-9da4-a6590369e92b (path=/Move-Out Docs)",
+    "10:53:40 Email skipped (either --no-send or email.enabled=false)."
+  ],
+  "error": null,
+  "property": {
+    "name": "The Villas at Ortega",
+    "proid": "87E6D232-BBD8-443B-BD43-8992C83AA58C",
+    "config": {
+      "proid": null,
+      "email": "pm@thevillasatortega.com",
+      "address1": "5327 Timuquana Rd",
+      "city": "Jacksonville",
+      "state": "FL",
+      "zip": "32210"
+    }
+  }
+}
