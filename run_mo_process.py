@@ -23,19 +23,15 @@ FLOW (in order)
  11. Docupost sendletter — pushes merged PDF to public repo, POSTs to
      https://app.docupost.com/api/1.1/wf/sendletter. Gated on the merged
      PDF existing (NOT on the resident email). Returns letter_id + cost.
- 12. Docupost v2 API GET /v2/letters/letter_<letter_id> — poll (up to 10 min)
-     for the USPS tracking #, then write a one-page Certified Mail Record to
-     `out/MO Docs - Mail Certification.pdf`. No dashboard login: Docupost
-     dropped passwords for emailed sign-in codes in December 2026.
- 13. ResMan API POST /Documents — upload merged PDF to /Move-Out Docs
-     (HARD-FAIL: email step needs the file in Documents to attach).
- 14. ResMan API POST /Documents — upload the mail record to /Move-Out Docs
-     (HARD-FAIL).
- 15. Open resident email, apply ***MO Docs Email template, attach the
+ 12. Open resident email, apply ***MO Docs Email template, attach the
      merged PDF via Add > Add from computer (opens a nested modal;
      uses set_input_files on its file input then clicks Ok). Click Send.
- 16. Verify via Communication Log (Kendo grid lazy-hydrates — waits 10s
-     then retries once at 15s).
+     ResMan files the attachment under Documents > Email Attachments.
+ 13. Verify via Communication Log (Kendo grid lazy-hydrates — retries).
+
+The USPS tracking # is NOT part of this run. Since December 2026 Docupost
+assigns it about an hour after mailing, so its webhook reports it to n8n
+(data.mailing_id == docupost.letterId in the result below).
 
 USAGE
     python run_mo_process.py --payload @payload.json
@@ -72,9 +68,9 @@ PAYLOAD (single object)
 
 ENV VARIABLES
     RESMAN_USER, RESMAN_PASS                   — ResMan web login (Playwright).
-    RESMAN_API_KEY, RESMAN_PARTNER_ID,         — ResMan Partner API (upload docs).
+    RESMAN_API_KEY, RESMAN_PARTNER_ID,         — ResMan Partner API (upload, no-email runs only).
       RESMAN_ACCOUNT_ID                          Basic auth + Account-Id header.
-    DOCUPOST_TOKEN                             — Docupost API (send letter + tracking lookup).
+    DOCUPOST_TOKEN                             — Docupost sendletter API.
     GITHUB_TOKEN                               — pushing merged PDF to repo/examples/.
                                                  (auto-provided by GH Actions)
     All creds also readable from Cardentials.txt (local dev fallback). Env wins.
@@ -114,7 +110,7 @@ RESULT
         "claimForm":              "out/Claim Form - <resident>.docx",
         "fasPdf":                 "out/Final Account Statement 8-3-2026 - <resident>.pdf",
         "combinedPdf":            "out/Move Out Docs - Unit <#>.pdf",
-        "combinedPdfDocumentId":  "<ResMan documentId>"    // from POST /Documents
+        "combinedPdfDocumentId":  "<ResMan documentId>"    // only when no email goes out
       },
       "email": {
         "attempted": true, "sent": true, "to": "...",
@@ -127,12 +123,9 @@ RESULT
         "letterId": "...", "cost": 12.33,
         "class": "usps_first_class", "servicelevel": "certified",
         "pdfUrl": "https://raw.githubusercontent.com/...",
-        "certification": {
-          "uploaded": true,
-          "path": "out/MO Docs - Mail Certification.pdf",
-          "documentId": "<ResMan documentId>",
-          "tracking": "92xxx...",
-          "error": null
+        "certification": {             // always empty; tracking comes by webhook
+          "uploaded": false, "path": null, "documentId": null,
+          "tracking": null, "error": null
         }
       },
       "github": { "repo": "ymi-flowing/mo-process", "runUrl": "..." },
@@ -142,7 +135,6 @@ RESULT
 """
 import argparse
 import base64
-import html
 import json
 import os
 import re
@@ -153,7 +145,6 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote as urllib_quote
-from zoneinfo import ZoneInfo
 
 from playwright.sync_api import sync_playwright, Page, TimeoutError as PWTimeout
 
@@ -172,9 +163,6 @@ PROPERTIES_FILE = HERE / "properties.json"
 
 # --- Docupost + GitHub Contents API defaults ---
 DOCUPOST_URL         = "https://app.docupost.com/api/1.1/wf/sendletter"
-# v2 reads letters sent through v1 as letter_<letter_id>, with the same token.
-DOCUPOST_LETTER_API  = "https://api.docupost.com/v2/letters/letter_{letter_id}"
-DOCUPOST_LETTER_URL  = "https://app.docupost.com/letter/{letter_id}"
 DOCUPOST_EXAMPLES    = "examples"     # path prefix in the repo where Move Out Docs PDFs land
 DOCUPOST_DEFAULTS = {
     "class":        "usps_first_class",
@@ -182,7 +170,6 @@ DOCUPOST_DEFAULTS = {
     "color":        False,
     "doublesided":  False,
 }
-CERT_FILENAME        = "MO Docs - Mail Certification.pdf"
 
 # --- ResMan Partner API (used to upload docs into resident's Documents tab) ---
 RESMAN_API_URL       = "https://partners-api.myresman.com"
@@ -1792,147 +1779,6 @@ def upload_document_via_api(
     raise RuntimeError(f"ResMan upload failed after retries: {last_err}")
 
 
-def wait_for_docupost_tracking(letter_id: str, token: str, poll_seconds: int = 600, interval: int = 5) -> dict:
-    """Poll Docupost's v2 API until the letter has a USPS tracking #, and
-    return the letter. Raises if the letter failed or was canceled, if the
-    token is refused, or if no tracking # shows up within poll_seconds.
-
-    Replaces the dashboard screenshot: Docupost dropped password login for
-    emailed sign-in codes in December 2026 (runs 52332088389, 52334355325).
-    Certified letters can show a blank or "PENDING" number at first."""
-    import requests  # type: ignore
-    url = DOCUPOST_LETTER_API.format(letter_id=letter_id)
-    deadline = time.time() + poll_seconds
-    last = None
-    while True:
-        try:
-            r = requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=30)
-            code = r.status_code
-            if code in (401, 403):
-                raise RuntimeError(
-                    f"Docupost refused the API token (HTTP {code}) while looking up letter "
-                    f"{letter_id}, which was already mailed. Check DOCUPOST_TOKEN."
-                )
-            letter = r.json() if code == 200 else None
-            note = f"HTTP {code}"
-        except (requests.RequestException, ValueError) as e:
-            letter, note = None, f"{type(e).__name__}"
-        if letter:
-            status = letter.get("status")
-            if status in ("failed", "canceled"):
-                raise RuntimeError(
-                    f"Docupost letter {letter_id} was NOT mailed: status is {status!r} "
-                    f"({letter.get('error')}). Resolve manually."
-                )
-            delivery = letter.get("delivery") or {}
-            tracking = str(delivery.get("tracking_number") or "")
-            if re.fullmatch(r"\d{18,}", tracking):
-                log(f"Docupost tracking #: {tracking}")
-                return letter
-            note = f"letter {status}, tracking {tracking or 'not assigned'}"
-        if note != last:
-            log(f"Docupost: waiting for tracking # ({note}).")
-            last = note
-        if time.time() >= deadline:
-            raise RuntimeError(
-                f"Docupost letter {letter_id} was mailed but no USPS tracking # was "
-                f"available within {poll_seconds}s (last: {note}). Check "
-                f"{DOCUPOST_LETTER_URL.format(letter_id=letter_id)} and finish this move-out "
-                f"by passing docupost.letterId, so the letter is not mailed twice."
-            )
-        time.sleep(interval)
-
-
-def check_letter_recipient(letter: dict, resident_name: str) -> None:
-    """Refuse a letter addressed to someone other than this resident. Guards
-    a mistyped docupost.letterId from filing one resident's mail record under
-    another. Docupost caps names at 40 characters, so compare that much."""
-    def norm(n):
-        return " ".join((n or "").split()).lower()[:40].strip()
-    addressed = (letter.get("to") or {}).get("name")
-    if not norm(resident_name) or norm(addressed) != norm(resident_name):
-        raise RuntimeError(
-            f"Docupost letter {letter.get('dashboard_id')} is addressed to {addressed!r}, "
-            f"not {resident_name!r}. Refusing to file it for this resident."
-        )
-
-
-def build_mail_record_html(letter: dict, resident_name: str, unit: str, property_name: str,
-                           document_name: str, now: datetime | None = None) -> str:
-    """One-page Certified Mail Record, from Docupost's v2 letter object."""
-    et = ZoneInfo("America/New_York")   # all properties are in Florida
-    esc = html.escape
-
-    def day(t):
-        return f"{t:%B} {t.day}, {t.year}"
-
-    def stamp(value, with_time=True):
-        if not value:
-            return None
-        t = value if isinstance(value, datetime) else datetime.fromisoformat(value.replace("Z", "+00:00"))
-        t = t.astimezone(et)
-        return f"{day(t)}, {t.hour % 12 or 12}:{t:%M %p} ET" if with_time else day(t)
-
-    def address(a):
-        lines = [a.get("name"), a.get("company"), a.get("address_line1"), a.get("address_line2"),
-                 f"{a.get('city')}, {a.get('state')} {a.get('postal_code')}"]
-        return "<br>".join(esc(x) for x in lines if x)
-
-    delivery = letter.get("delivery") or {}
-    tracking = esc(str(delivery.get("tracking_number")))
-    status = str(delivery.get("status") or "unknown").replace("_", " ").capitalize()
-    service = {"usps_first_class": "USPS First Class"}.get(letter.get("mail_class"), str(letter.get("mail_class")))
-    service += {"certified": ", Certified Mail",
-                "certified_return_receipt": ", Certified Mail with return receipt"}.get(letter.get("extra_service"), "")
-    cost = letter.get("cost")
-    rows = [
-        ("Mail service", service),
-        ("Submitted to DocuPost", stamp(letter.get("created_at"))),
-        ("Send date", stamp(delivery.get("send_date"))),
-        ("Expected delivery", stamp(delivery.get("expected_delivery_date"), with_time=False)),
-        ("Document mailed", document_name),
-        ("Pages", f"{letter.get('page_count')}, {'color' if letter.get('color') else 'black and white'}, "
-                  f"{'double-sided' if letter.get('double_sided') else 'single-sided'}"),
-        ("Cost", f"${cost:.2f}" if cost is not None else None),
-        ("DocuPost letter ID", letter.get("dashboard_id")),
-    ]
-    table = "".join(f"<tr><td>{esc(k)}</td><td>{esc(str(v))}</td></tr>" for k, v in rows if v)
-    who = ", ".join(x for x in (resident_name, f"Unit {unit}" if unit else "", property_name) if x)
-    return f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Certified Mail Record</title><style>
-@page {{ size: Letter; margin: 0 }} * {{ box-sizing: border-box }}
-body {{ margin: 0; padding: .8in .85in; font: 11pt/1.5 'Segoe UI', Arial, 'Liberation Sans', sans-serif; color: #1c2430 }}
-h1 {{ font-size: 21pt; line-height: 1.2; margin: 0 0 4px; font-weight: 600 }} .who {{ color: #55606e; margin: 0 0 26px }}
-.trk {{ border: 1.5px solid #1c2430; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 28px }}
-.trk a {{ font-size: 17pt; font-weight: 600; color: #1c2430; text-decoration: none }}
-.lbl {{ color: #55606e; font-size: 9.5pt; font-weight: 400 }} .st {{ text-align: right; font-weight: 600; font-size: 13pt }}
-.two {{ display: grid; grid-template-columns: 1fr 1fr; gap: 32px; margin-bottom: 28px }} h2 {{ font-size: 11pt; margin: 0 0 4px; font-weight: 600 }}
-table {{ width: 100%; border-collapse: collapse }} td {{ padding: 8px 0; border-top: 1px solid #d5dae1; vertical-align: top }}
-td:first-child {{ width: 38%; color: #55606e }} tr:last-child td {{ border-bottom: 1px solid #d5dae1 }}
-.foot {{ margin-top: 26px; color: #55606e; font-size: 9pt }}
-</style><body><h1>Certified Mail Record</h1><p class="who">{esc(who)}</p>
-<div class="trk"><div><div class="lbl">USPS tracking number</div><a href="https://tools.usps.com/go/TrackConfirmAction?tLabels={tracking}">{tracking}</a></div>
-<div class="st"><div class="lbl">Status when saved</div>{esc(status)}</div></div>
-<div class="two"><div><h2>Mailed to</h2>{address(letter.get('to') or {})}</div><div><h2>Mailed from</h2>{address(letter.get('from') or {})}</div></div>
-<table>{table}</table>
-<p class="foot">Created {stamp(now or datetime.now(timezone.utc))} from DocuPost's record of this letter.</p></body></html>"""
-
-
-def write_mail_record_pdf(pw, letter: dict, out_dir: Path, **fields) -> Path:
-    """Render the record to out_dir/CERT_FILENAME. Uses its own headless
-    browser, so it works from a headed run and never touches ResMan's page."""
-    path = out_dir / CERT_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    browser = pw.chromium.launch(headless=True)
-    try:
-        page = browser.new_page()
-        page.set_content(build_mail_record_html(letter, **fields))
-        page.pdf(path=str(path), format="Letter", print_background=True)
-    finally:
-        browser.close()
-    log(f"Saved Certified Mail Record: {path}")
-    return path
-
-
 # ------------------------------ Runner main --------------------------------
 
 def resident_name_from_page(page: Page) -> str:
@@ -2220,7 +2066,7 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             # Resume mode: MOR is already approved. Skip MOR click, charges,
             # approve, claim-form generation, FAS download, and merge. Just
             # rebuild the state we need (resident scope + on-disk merged PDF)
-            # and fall through to Docupost / cert / API upload / email.
+            # and fall through to Docupost / email.
             mor_info = read_lease_scope_for_resume(page, lease_url, known_property_names=list(PROPERTIES.keys()))
         else:
             mor_info = _screenshot_on_failure(
@@ -2341,7 +2187,7 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             # the Claim Form regenerates with just the resident/property header
             # — residents already received the full packet (with real numbers)
             # from the first run; this retry exists only to satisfy downstream
-            # steps that failed before (email / cert / upload).
+            # steps that failed before (email).
             cf_charges = [] if already_approved else charges
             cf_totals  = None if already_approved else result["mor"]["totals"]
             claim_form_path = generate_claim_form(
@@ -2411,24 +2257,25 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
                 )
 
         # ============================================================
-        # NEW FLOW ORDER (2026-08-04):
+        # FLOW ORDER (2026-12-29):
         #   1. Docupost sendletter (needs merged PDF only, NOT gated on email)
-        #   2. Tracking # + Certified Mail Record from Docupost's API
-        #   3. API-upload merged PDF to /Move-Out Docs   (HARD-FAIL)
-        #   4. API-upload mail record to /Move-Out Docs  (HARD-FAIL)
-        #   5. Resident email: open dialog, attach merged PDF via
+        #   2. Resident email: open dialog, attach merged PDF via
         #      'Add > Add from computer' (nested modal), click Send
-        #   6. Comm Log verify
+        #   3. Comm Log verify
+        # No tracking lookup: Docupost assigns the number about an hour after
+        # mailing and its webhook reports it to n8n. No separate upload: the
+        # emailed PDF lands in Documents > Email Attachments. Runs that send
+        # no email upload the PDF to /Move-Out Docs instead.
         # The 'Add from ResMan' picker was dropped 2026-08-04 — checkbox
         # scraping was consistently flaky against ResMan's Kendo grid, and
-        # the merged PDF is on disk anyway (that's what we just API-uploaded).
+        # the merged PDF is on disk anyway.
         # ============================================================
 
         # ------- Step 1: Docupost sendletter -------
         # Supports payload.docupost.letterId to REUSE an existing queued
-        # letter (skip the sendletter call, jump straight to cert capture).
+        # letter (skip the sendletter call, jump straight to the email).
         # Needed when a prior run queued the letter but crashed before the
-        # cert/upload/email tail — we don't want to double-mail residents.
+        # email tail — we don't want to double-mail residents.
         dp_cfg = payload.get("docupost") or {}
         dp_enabled = dp_cfg.get("enabled") is not False
         existing_letter_id = dp_cfg.get("letterId")
@@ -2494,79 +2341,29 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             log("Docupost skipped: docupost.enabled=false in payload.")
             result["docupost"] = {"skipped": "disabled_in_payload"}
 
-        # ------- Step 2: Tracking # + Certified Mail Record from Docupost's API -------
-        # The certified letter is already mailed at this point (irreversible).
-        # If the tracking # or the record cannot be produced, treat it as a
-        # hard error so n8n alerts a human — the run must not report success
-        # when the audit trail is incomplete.
-        cert_path_actual: Path | None = None
-        cert_tracking: str | None = None
-        letter_id = (result["docupost"] or {}).get("letterId")
-        if letter_id:
-            dp_token = _load_docupost_send_token()
-            if not dp_token:
-                raise RuntimeError(
-                    f"Docupost letter {letter_id} was mailed but its tracking # cannot be "
-                    "looked up: DOCUPOST_TOKEN not set (env or Cardentials.txt)."
-                )
-            letter = wait_for_docupost_tracking(letter_id, dp_token)
-            check_letter_recipient(letter, resident_name)
-            cert_tracking = letter["delivery"]["tracking_number"]
-            cert_path_actual = write_mail_record_pdf(
-                pw, letter, out_dir,
-                resident_name=resident_name,
-                unit=result["resident"]["unit"] or "",
-                property_name=prop_name,
-                document_name=combined.name if combined else "",
-            )
+        # Kept, always empty, because n8n's summary email reads this block.
+        result["docupost"]["certification"] = {
+            "uploaded": False, "path": None, "documentId": None,
+            "tracking": None, "error": None,
+        }
 
-        # ------- Step 3: API-upload merged PDF (HARD-FAIL) -------
-        # Merged PDF must be in ResMan Documents so residents/staff can
-        # find the mailed docs later. Attach step uses the local file, so
-        # this failure only blocks the "in Documents" side — but per policy
-        # (README) we treat it as fatal so a bad run doesn't slip through.
-        oid = mor_info.get("oid")
-        property_id = (
-            (prop_cfg or {}).get("proid")
-            or result["property"]["proid"]
-            or prop_signals.get("proid")
-        )
-        merged_doc_id: str | None = None
-        if combined:
+        # The emailed PDF is filed by ResMan itself. With no email, upload it
+        # so staff can still find the packet that was mailed.
+        if combined and not email_enabled:
+            oid = mor_info.get("oid")
+            property_id = (
+                (prop_cfg or {}).get("proid")
+                or result["property"]["proid"]
+                or prop_signals.get("proid")
+            )
             if not oid or not property_id:
                 raise RuntimeError(
                     f"Cannot API-upload merged PDF: missing oid={oid!r} or propertyId={property_id!r}"
                 )
             resp = upload_document_via_api(combined, object_id=oid, property_id=property_id)
-            merged_doc_id = resp.get("documentId")
-            result["docs"]["combinedPdfDocumentId"] = merged_doc_id
+            result["docs"]["combinedPdfDocumentId"] = resp.get("documentId")
 
-        # ------- Step 4: API-upload Certified Mail Record (HARD-FAIL) -------
-        cert_uploaded = False
-        cert_doc_id: str | None = None
-        if cert_path_actual and cert_path_actual.exists():
-            if not oid or not property_id:
-                raise RuntimeError(
-                    f"Cannot API-upload mail record: missing oid={oid!r} or propertyId={property_id!r}"
-                )
-            resp = upload_document_via_api(
-                cert_path_actual, object_id=oid, property_id=property_id,
-            )
-            cert_uploaded = True
-            cert_doc_id = resp.get("documentId")
-
-        result["docupost"] = {
-            **(result["docupost"] or {}),
-            "certification": {
-                "uploaded":   cert_uploaded,
-                "path":       str(cert_path_actual) if cert_uploaded and cert_path_actual else None,
-                "documentId": cert_doc_id,
-                "tracking":   cert_tracking,
-                "error":      None,
-            },
-        }
-
-        # ------- Step 5: Resident email — attach merged PDF, send -------
+        # ------- Step 2: Resident email — attach merged PDF, send -------
         if email_enabled:
             open_send_email_dialog(page)
             set_from(page, from_pref)
@@ -2576,8 +2373,7 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             # via the 'Add from computer' modal. The old 'Add from ResMan'
             # picker was consistently flaky — checkbox couldn't be selected
             # even after ResMan API had indexed the doc (Randall Huberty
-            # 2026-08-04). The merged PDF is already on disk anyway, and
-            # ResMan Documents still holds it via the API upload step above.
+            # 2026-08-04). The merged PDF is already on disk anyway.
             if combined:
                 local_paths = [combined]
             else:
@@ -2592,7 +2388,7 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             click_send(page)
             result["email"]["sent"] = True
 
-            # ------- Step 6: Verify via Communication Log -------
+            # ------- Step 3: Verify via Communication Log -------
             # Three-step retry (10s → 15s → 20s) because ResMan's Kendo grid
             # lazy-hydrates after the accordion opens and can run past 15s
             # on a slow backend. If all three retries miss, the email cannot

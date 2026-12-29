@@ -2,7 +2,7 @@
 
 Automates closing out a former resident's Final Account Statement in ResMan and generating the FL statutory Notice of Intention to Impose Claim on Security Deposit (Fla. Stat. § 83.49(3)).
 
-**End-to-end**: MOR approve → Claim Form + FAS merge → certified mail via Docupost → certified mail record → upload both docs to a `/Move-Out Docs` folder via ResMan API → resident email → Comm Log verify.
+**End-to-end**: MOR approve → Claim Form + FAS merge → certified mail via Docupost → resident email → Comm Log verify.
 
 ## Flow (in order)
 
@@ -12,15 +12,12 @@ Login → open Move Out Rec → fill date + charges → capture totals → appro
       → generate Claim Form docx → poll Documents tab up to 30s for FAS PDF
       → merge (strip empty page) → HARD-FAIL if Docupost enabled but merge missing
       → Docupost sendletter (push PDF to public repo, POST /sendletter)
-      → Docupost v2 API: tracking # → Certified Mail Record PDF
-      → ResMan API: POST /Documents  (merged PDF → /Move-Out Docs, HARD-fail)
-      → ResMan API: POST /Documents  (mail record → /Move-Out Docs, HARD-fail)
       → open Send Email → apply template → attach merged PDF via
          Add > Add from computer (nested modal, set_input_files + Ok) → Send
       → Comm Log verify (Kendo grid lazy-hydrate — waits up to 25s)
 ```
 
-**Typical run**: 4-5 min in CI. Biggest single wait is the Docupost tracking-number poll (up to 10 min; run hard-fails if tracking # never appears so n8n alerts a human).
+**Typical run**: 2-3 min in CI. The run does not wait for a USPS tracking # (see [Tracking numbers](#tracking-numbers-docupost-webhook)).
 
 ## Result JSON — what n8n gets back
 
@@ -67,10 +64,10 @@ Always these top-level keys, always a JSON object even on error/crash. `status �
     "servicelevel": "certified",
     "pdfUrl":       "https://raw.githubusercontent.com/ymi-flowing/mo-process/main/examples/...",
     "certification": {
-      "uploaded":   true,
-      "path":       "out/MO Docs - Mail Certification.pdf",
-      "documentId": "<ResMan documentId>",
-      "tracking":   "92071902358909000043674521",
+      "uploaded":   false,
+      "path":       null,
+      "documentId": null,
+      "tracking":   null,
       "error":      null
     }
   },
@@ -172,7 +169,7 @@ Body fields the runner sends:
 - `propertyId` = property GUID (from properties.json → `proid`)
 - `Id` = `oid` (BillingAccountId — extracted from MOR data-href query string)
 - `type` = `Lease`
-- `file` = merged PDF or mail record bytes
+- `file` = merged PDF bytes
 - `fileName` = filename to display in Documents
 - `path` = `/Move-Out Docs` (folder auto-created if it doesn't exist)
 - `showInResidentPortal` = `false`
@@ -180,8 +177,7 @@ Body fields the runner sends:
 Response returns `documentId` (logged into result JSON). Retries on Cloudflare 5xx (502/503/504) up to 3× with 65s backoff.
 
 **Failure policy**:
-- **Merged PDF upload = HARD-FAIL.** If it fails, the email step can't attach → whole run marked `status: error`.
-- **Mail record upload = HARD-FAIL.** The letter is already mailed; finish with `docupost.letterId`.
+- **Used only when no resident email goes out** (`email.enabled: false` or `--no-send`). On a normal run ResMan files the emailed PDF under Documents > Email Attachments. A failed upload is a HARD-FAIL.
 
 ## No partial packets
 
@@ -190,7 +186,7 @@ The runner raises **before any delivery step** (Docupost, resident email, ResMan
 - **Property unresolved** → raise before touching MOR (see [Multi-property support](#multi-property-support)).
 - **FAS PDF not found on Documents tab within 30s AND `docupost.enabled ≠ false`** → raise before the resident email (`run_mo_process.py:2043` area). Introduced 2026-09-29 after MO Process run 36573610847 silently downgraded and shipped a claim-form-only email while skipping Docupost.
 - **docx → PDF conversion failed AND `docupost.enabled ≠ false`** → raise before the resident email. LibreOffice or MS Word must be installed.
-- **Merged PDF API-upload to ResMan failed** → the email step can't attach → whole run marked `status: error` (see above).
+- **Resident email not confirmed in the Communication Log** → whole run marked `status: error`.
 
 Rule: a run either delivers every requested artifact (`status: "sent"`), or halts loudly (`status: "error"`) so a human can finish it manually. A run must never ship a subset of the requested payload as success.
 
@@ -211,21 +207,19 @@ color=false, doublesided=false, description=<internal ≤40 chars>
 Gotchas learned the hard way:
 - `servicelevel=certified` **requires** `class=usps_first_class`. `usps_standard` silently ignores certified.
 - `pdf` must be **publicly reachable**. The runner pushes the merged PDF to `examples/` in this public repo via the GitHub Contents API and hands Docupost the `raw.githubusercontent.com` URL.
-- Response: `{status, letter_id, cost}` — only 3 fields, **no tracking number**. Tracking # comes from the v2 API (next section).
+- Response: `{status, letter_id, cost}` — only 3 fields, **no tracking number**. Tracking # arrives later by webhook (next section).
 - Cost for a 3-page certified B&W single-sided letter: **~$12.33**.
 - Cancel test letters within 1 hour at https://docupost.com/letters to avoid charge.
 
-## Tracking # and Certified Mail Record (Docupost v2 API)
+## Tracking numbers (Docupost webhook)
 
-Docupost replaced password login with emailed sign-in codes in December 2026, so the runner no longer opens the dashboard. It uses the same `DOCUPOST_TOKEN` as the send step:
+Since its December 2026 upgrade Docupost has no password login, holds every letter for a one-hour cancellation window, and assigns the USPS tracking # only after that. So the runner does not look it up. A Docupost webhook to n8n records it instead:
 
-1. `wait_for_docupost_tracking()` polls `GET https://api.docupost.com/v2/letters/letter_<letter_id>` (token in the `Authorization: Bearer` header) every 5s for up to **600s (10 min)** until `delivery.tracking_number` is a real number. Transient errors are retried. A refused token, or a `failed` / `canceled` letter, stops the run at once.
-2. `check_letter_recipient()` refuses a letter addressed to someone else (guards a mistyped `docupost.letterId`).
-3. `write_mail_record_pdf()` saves a one-page record (tracking #, status, addresses, dates, pages, cost, letter ID) as `out/MO Docs - Mail Certification.pdf`.
+- Event: `mailing.handed_to_carrier`. Also worth recording: `mailing.failed`, `mailing.canceled`, `mailing.returned_to_sender`.
+- Match on `data.mailing_id`, which equals `docupost.letterId` in the result JSON. `data.api_id` is null, because letters are sent through the v1 API.
+- The payload has `data.tracking_number` but no resident name or unit. To get them, call `GET https://api.docupost.com/v2/letters/letter_<mailing_id>` with `Authorization: Bearer <DOCUPOST_TOKEN>`; `description` is `Unit <#> - <resident>`.
 
-**Any failure here is a HARD-FAIL** so n8n alerts a human. The letter is already mailed at that point: finish the move-out with `docupost.letterId`, never by re-sending.
-
-API reference: https://api.docupost.com/openapi.yaml
+If a run fails after the letter was mailed, finish it with `docupost.letterId`, never by re-sending. API reference: https://api.docupost.com/openapi.yaml
 
 ## Privacy tradeoff
 
@@ -261,7 +255,7 @@ Every real resident's merged claim form briefly ends up as a public file at `raw
 - `charges[].category` optional (default `Cleaning/Damage Charges`).
 - `morDate` optional (`M/D/YYYY`). When omitted, the runner reads the resident's Move-out date from ResMan: future → uses the move-out date, past → uses today. Explicit `morDate` always wins.
 - `email.from`: `property` or `assistant`.
-- `docupost.enabled: false` skips the certified-mail step; the runner still uploads the docs and emails the resident.
+- `docupost.enabled: false` skips the certified-mail step; the runner still emails the resident.
 
 ## Run (local)
 
@@ -290,7 +284,7 @@ Workflow `mo-process.yml` accepts:
 | `RESMAN_API_KEY` | ResMan Partner API — Basic auth password |
 | `RESMAN_PARTNER_ID` | ResMan Partner API — Basic auth username (`SNSaPi`) |
 | `RESMAN_ACCOUNT_ID` | ResMan Partner API — `ResMan-Account-Id` header (`1550`) |
-| `DOCUPOST_TOKEN` | Docupost API (send letter + tracking lookup) |
+| `DOCUPOST_TOKEN` | Docupost sendletter API |
 
 `GITHUB_TOKEN` is auto-provided by Actions; the workflow has `permissions: { contents: write }` so the runner can push the merged PDF into `examples/` via the Contents API.
 
