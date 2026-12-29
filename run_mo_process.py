@@ -23,14 +23,14 @@ FLOW (in order)
  11. Docupost sendletter — pushes merged PDF to public repo, POSTs to
      https://app.docupost.com/api/1.1/wf/sendletter. Gated on the merged
      PDF existing (NOT on the resident email). Returns letter_id + cost.
- 12. Capture cert screenshot from Docupost dashboard (fresh browser
-     context; polls up to 180s for USPS tracking #; screenshots the
-     .bubble-element.Group containing Delivery Status + Recipient + Sender).
-     Saves as `out/MO Docs - Mail Certification.png`.
+ 12. Docupost v2 API GET /v2/letters/letter_<letter_id> — poll (up to 10 min)
+     for the USPS tracking #, then write a one-page Certified Mail Record to
+     `out/MO Docs - Mail Certification.pdf`. No dashboard login: Docupost
+     dropped passwords for emailed sign-in codes in December 2026.
  13. ResMan API POST /Documents — upload merged PDF to /Move-Out Docs
      (HARD-FAIL: email step needs the file in Documents to attach).
- 14. ResMan API POST /Documents — upload cert PNG to /Move-Out Docs
-     (SOFT-FAIL: letter is already mailed).
+ 14. ResMan API POST /Documents — upload the mail record to /Move-Out Docs
+     (HARD-FAIL).
  15. Open resident email, apply ***MO Docs Email template, attach the
      merged PDF via Add > Add from computer (opens a nested modal;
      uses set_input_files on its file input then clicks Ok). Click Send.
@@ -74,8 +74,7 @@ ENV VARIABLES
     RESMAN_USER, RESMAN_PASS                   — ResMan web login (Playwright).
     RESMAN_API_KEY, RESMAN_PARTNER_ID,         — ResMan Partner API (upload docs).
       RESMAN_ACCOUNT_ID                          Basic auth + Account-Id header.
-    DOCUPOST_TOKEN                             — Docupost sendletter API.
-    DOCUPOST_WEB_USER, DOCUPOST_WEB_PASS       — Docupost dashboard (cert screenshot).
+    DOCUPOST_TOKEN                             — Docupost API (send letter + tracking lookup).
     GITHUB_TOKEN                               — pushing merged PDF to repo/examples/.
                                                  (auto-provided by GH Actions)
     All creds also readable from Cardentials.txt (local dev fallback). Env wins.
@@ -130,7 +129,7 @@ RESULT
         "pdfUrl": "https://raw.githubusercontent.com/...",
         "certification": {
           "uploaded": true,
-          "path": "out/MO Docs - Mail Certification.png",
+          "path": "out/MO Docs - Mail Certification.pdf",
           "documentId": "<ResMan documentId>",
           "tracking": "92xxx...",
           "error": null
@@ -143,6 +142,7 @@ RESULT
 """
 import argparse
 import base64
+import html
 import json
 import os
 import re
@@ -153,6 +153,7 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote as urllib_quote
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import sync_playwright, Page, TimeoutError as PWTimeout
 
@@ -171,7 +172,8 @@ PROPERTIES_FILE = HERE / "properties.json"
 
 # --- Docupost + GitHub Contents API defaults ---
 DOCUPOST_URL         = "https://app.docupost.com/api/1.1/wf/sendletter"
-DOCUPOST_LOGIN_URL   = "https://app.docupost.com/login"
+# v2 reads letters sent through v1 as letter_<letter_id>, with the same token.
+DOCUPOST_LETTER_API  = "https://api.docupost.com/v2/letters/letter_{letter_id}"
 DOCUPOST_LETTER_URL  = "https://app.docupost.com/letter/{letter_id}"
 DOCUPOST_EXAMPLES    = "examples"     # path prefix in the repo where Move Out Docs PDFs land
 DOCUPOST_DEFAULTS = {
@@ -180,7 +182,7 @@ DOCUPOST_DEFAULTS = {
     "color":        False,
     "doublesided":  False,
 }
-CERT_FILENAME        = "MO Docs - Mail Certification.png"
+CERT_FILENAME        = "MO Docs - Mail Certification.pdf"
 
 # --- ResMan Partner API (used to upload docs into resident's Documents tab) ---
 RESMAN_API_URL       = "https://partners-api.myresman.com"
@@ -1633,26 +1635,6 @@ def send_via_docupost(cfg: dict, sender: dict, recipient: dict, pdf_url: str, to
     }
 
 
-def _load_docupost_web_creds() -> tuple[str | None, str | None]:
-    """Resolve Docupost dashboard credentials. Env wins over Cardentials.txt
-    so CI can override with GitHub Secrets; local dev falls back to the file."""
-    user = os.environ.get("DOCUPOST_WEB_USER")
-    pw   = os.environ.get("DOCUPOST_WEB_PASS")
-    if user and pw:
-        return user, pw
-    cred_file = HERE / "Cardentials.txt"
-    if not cred_file.exists():
-        return user, pw
-    try:
-        text = cred_file.read_text(encoding="utf-8")
-    except Exception:
-        return user, pw
-    m = re.search(r"Docupost Web Login.*?Username:\s*(\S+).*?Password:\s*(\S+)", text, re.S | re.I)
-    if not m:
-        return user, pw
-    return user or m.group(1).strip(), pw or m.group(2).strip()
-
-
 def _load_docupost_send_token() -> str | None:
     """Resolve Docupost sendletter API token. Env wins over Cardentials.txt."""
     tok = os.environ.get("DOCUPOST_TOKEN")
@@ -1810,163 +1792,145 @@ def upload_document_via_api(
     raise RuntimeError(f"ResMan upload failed after retries: {last_err}")
 
 
-def capture_docupost_certification(
-    browser,
-    letter_id: str,
-    out_dir: Path,
-    web_user: str,
-    web_pass: str,
-    poll_seconds: int = 600,
-) -> tuple[Path | None, str | None]:
-    """Log into the Docupost dashboard, open the letter, wait for the USPS
-    tracking # to render, and screenshot the middle panel (delivery status +
-    order summary + recipient + sender) to `out_dir/MO Docs - Mail
-    Certification.png`. Returns (path, tracking_number) — either may be None
-    on soft failure. NEVER raises; callers log and move on.
+def wait_for_docupost_tracking(letter_id: str, token: str, poll_seconds: int = 600, interval: int = 5) -> dict:
+    """Poll Docupost's v2 API until the letter has a USPS tracking #, and
+    return the letter. Raises if the letter failed or was canceled, if the
+    token is refused, or if no tracking # shows up within poll_seconds.
 
-    Default poll is 600s (10 min): Docupost's "Preparing" stage can run
-    several minutes before the letter transitions to "On the way" with a
-    tracking #. Prior 180s cap silently timed out on slow queues (run
-    38419865425, 2026-10-13 — screenshot showed status still "Processing /
-    Preparing" at 180s). Caller enforces hard-fail when tracking is None."""
-    from playwright.sync_api import Error as PWError
-    cert_path = out_dir / CERT_FILENAME
-    context = browser.new_context(viewport={"width": 1400, "height": 1200})
-    try:
-        page = context.new_page()
-        # IMPORTANT: log in FIRST via /login, then navigate to the letter URL.
-        # Landing on /letter/<id> without an active session triggers Docupost's
-        # checkout/upsell modal — it hijacks the page and any URL-based checks
-        # give false positives. Login-first is the only reliable flow.
-        # (User-flagged 2026-08-04 after two failed smoke tests.)
-        log("Docupost: going to /login first (letter URL requires active session).")
-        page.goto(DOCUPOST_LOGIN_URL, wait_until="domcontentloaded")
+    Replaces the dashboard screenshot: Docupost dropped password login for
+    emailed sign-in codes in December 2026 (runs 52332088389, 52334355325).
+    Certified letters can show a blank or "PENDING" number at first."""
+    import requests  # type: ignore
+    url = DOCUPOST_LETTER_API.format(letter_id=letter_id)
+    deadline = time.time() + poll_seconds
+    last = None
+    while True:
         try:
-            page.wait_for_function(
-                r"""() => {
-                  if (document.querySelector('input[type="email"]')) return true;
-                  // Persistent session may bounce us straight to /dashboard.
-                  if (location.pathname.startsWith('/dashboard')) return true;
-                  return false;
-                }""",
-                timeout=20000,
+            r = requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=30)
+            code = r.status_code
+            if code in (401, 403):
+                raise RuntimeError(
+                    f"Docupost refused the API token (HTTP {code}) while looking up letter "
+                    f"{letter_id}, which was already mailed. Check DOCUPOST_TOKEN."
+                )
+            letter = r.json() if code == 200 else None
+            note = f"HTTP {code}"
+        except (requests.RequestException, ValueError) as e:
+            letter, note = None, f"{type(e).__name__}"
+        if letter:
+            status = letter.get("status")
+            if status in ("failed", "canceled"):
+                raise RuntimeError(
+                    f"Docupost letter {letter_id} was NOT mailed: status is {status!r} "
+                    f"({letter.get('error')}). Resolve manually."
+                )
+            delivery = letter.get("delivery") or {}
+            tracking = str(delivery.get("tracking_number") or "")
+            if re.fullmatch(r"\d{18,}", tracking):
+                log(f"Docupost tracking #: {tracking}")
+                return letter
+            note = f"letter {status}, tracking {tracking or 'not assigned'}"
+        if note != last:
+            log(f"Docupost: waiting for tracking # ({note}).")
+            last = note
+        if time.time() >= deadline:
+            raise RuntimeError(
+                f"Docupost letter {letter_id} was mailed but no USPS tracking # was "
+                f"available within {poll_seconds}s (last: {note}). Check "
+                f"{DOCUPOST_LETTER_URL.format(letter_id=letter_id)} and finish this move-out "
+                f"by passing docupost.letterId, so the letter is not mailed twice."
             )
-        except PWError as e:
-            log(f"Docupost: /login neither showed form nor bounced to dashboard: {e}")
+        time.sleep(interval)
 
-        has_login_form = page.evaluate(
-            r"""() => !!document.querySelector('input[type="email"]')"""
+
+def check_letter_recipient(letter: dict, resident_name: str) -> None:
+    """Refuse a letter addressed to someone other than this resident. Guards
+    a mistyped docupost.letterId from filing one resident's mail record under
+    another. Docupost caps names at 40 characters, so compare that much."""
+    def norm(n):
+        return " ".join((n or "").split()).lower()[:40].strip()
+    addressed = (letter.get("to") or {}).get("name")
+    if not norm(resident_name) or norm(addressed) != norm(resident_name):
+        raise RuntimeError(
+            f"Docupost letter {letter.get('dashboard_id')} is addressed to {addressed!r}, "
+            f"not {resident_name!r}. Refusing to file it for this resident."
         )
-        if has_login_form:
-            log("Docupost: login form detected; signing in.")
-            try:
-                email_box    = page.locator('input[type="email"]').first
-                password_box = page.locator('input[type="password"]').first
-                email_box.wait_for(state="visible", timeout=15000)
-                email_box.fill(web_user, timeout=10000)
-                password_box.fill(web_pass, timeout=10000)
-                page.get_by_role("button", name="Log in").click()
-                # After login, Docupost redirects to /dashboard. Wait for that.
-                page.wait_for_function(
-                    r"""() => location.pathname.startsWith('/dashboard')""",
-                    timeout=30000,
-                )
-                log("Docupost: login succeeded (on /dashboard).")
-            except PWError as e:
-                log(f"Docupost login failed: {e}. URL now: {page.url}")
-        else:
-            log(f"Docupost: session already active ({page.url}); skipping login.")
 
-        # NOW go to the letter URL with an active session.
-        log(f"Docupost: navigating to letter {letter_id}")
-        page.goto(DOCUPOST_LETTER_URL.format(letter_id=letter_id), wait_until="domcontentloaded")
-        try:
-            page.wait_for_function(
-                r"""() => (document.body ? (document.body.innerText || '') : '').includes('Delivery Status')""",
-                timeout=25000,
-            )
-        except PWError as e:
-            log(f"Docupost: letter page 'Delivery Status' text not visible: {e}")
-        try:
-            page.wait_for_load_state("networkidle", timeout=10000)
-        except PWError:
-            pass
-        # Poll for the tracking #. Each iteration is wrapped so a transient
-        # nav (Bubble.io does async rerenders) doesn't blow up the loop.
-        tracking = None
-        deadline = time.time() + poll_seconds
-        while time.time() < deadline:
-            try:
-                tracking = page.evaluate(
-                    r"""() => {
-                      const m = (document.body.innerText || '').match(/USPS Tracking #\s*(\d{18,})/);
-                      return m ? m[1] : null;
-                    }"""
-                )
-            except PWError as e:
-                log(f"Docupost poll iteration transient error (retrying): {e}")
-                tracking = None
-            if tracking:
-                break
-            page.wait_for_timeout(2000)
-        if tracking:
-            log(f"Docupost tracking #: {tracking}")
-        else:
-            log(f"Docupost tracking # not visible after {poll_seconds}s — screenshotting current state.")
-        # Give the delivery card a beat to finish rendering.
-        page.wait_for_timeout(500)
-        # Screenshot the smallest .bubble-element.Group that contains all of
-        # 'Delivery Status' + 'Recipient' + 'Sender'. Bubble.io wraps every
-        # visual container in .bubble-element.Group, so picking the smallest
-        # matching one gives us the exact middle-content column — reliably,
-        # unlike the old text-node walker that failed when Bubble injected
-        # spans around the label. Verified against live letter 2026-07-27.
-        cert_path.parent.mkdir(parents=True, exist_ok=True)
-        element = None
-        for attempt in range(3):
-            try:
-                panel_handle = page.evaluate_handle(
-                    r"""() => {
-                      const groups = Array.from(document.querySelectorAll('.bubble-element.Group'));
-                      const matches = groups.filter(g => {
-                        const t = g.innerText || '';
-                        return t.includes('Delivery Status')
-                            && t.includes('Recipient')
-                            && t.includes('Sender');
-                      });
-                      if (!matches.length) return null;
-                      matches.sort((a, b) => (a.innerText.length - b.innerText.length));
-                      return matches[0];
-                    }"""
-                )
-                element = panel_handle.as_element() if panel_handle else None
-                if element:
-                    break
-                # No match yet — the letter shell may still be rendering.
-                log(f"Docupost panel not found on attempt {attempt+1}; waiting 3s.")
-                page.wait_for_timeout(3000)
-            except PWError as e:
-                log(f"Docupost panel handle transient error attempt {attempt+1}: {e}")
-                page.wait_for_timeout(1500)
-        if element:
-            try:
-                element.screenshot(path=str(cert_path))
-            except PWError as e:
-                log(f"Element screenshot failed, falling back to viewport: {e}")
-                page.screenshot(path=str(cert_path))
-        else:
-            log("Docupost middle panel selector missed — falling back to viewport screenshot.")
-            page.screenshot(path=str(cert_path))
-        log(f"Saved Docupost certification: {cert_path}")
-        return cert_path, tracking
-    except Exception as e:
-        log(f"Docupost certification capture failed: {type(e).__name__}: {e}")
-        return None, None
+
+def build_mail_record_html(letter: dict, resident_name: str, unit: str, property_name: str,
+                           document_name: str, now: datetime | None = None) -> str:
+    """One-page Certified Mail Record, from Docupost's v2 letter object."""
+    et = ZoneInfo("America/New_York")   # all properties are in Florida
+    esc = html.escape
+
+    def day(t):
+        return f"{t:%B} {t.day}, {t.year}"
+
+    def stamp(value, with_time=True):
+        if not value:
+            return None
+        t = value if isinstance(value, datetime) else datetime.fromisoformat(value.replace("Z", "+00:00"))
+        t = t.astimezone(et)
+        return f"{day(t)}, {t.hour % 12 or 12}:{t:%M %p} ET" if with_time else day(t)
+
+    def address(a):
+        lines = [a.get("name"), a.get("company"), a.get("address_line1"), a.get("address_line2"),
+                 f"{a.get('city')}, {a.get('state')} {a.get('postal_code')}"]
+        return "<br>".join(esc(x) for x in lines if x)
+
+    delivery = letter.get("delivery") or {}
+    tracking = esc(str(delivery.get("tracking_number")))
+    status = str(delivery.get("status") or "unknown").replace("_", " ").capitalize()
+    service = {"usps_first_class": "USPS First Class"}.get(letter.get("mail_class"), str(letter.get("mail_class")))
+    service += {"certified": ", Certified Mail",
+                "certified_return_receipt": ", Certified Mail with return receipt"}.get(letter.get("extra_service"), "")
+    cost = letter.get("cost")
+    rows = [
+        ("Mail service", service),
+        ("Submitted to DocuPost", stamp(letter.get("created_at"))),
+        ("Send date", stamp(delivery.get("send_date"))),
+        ("Expected delivery", stamp(delivery.get("expected_delivery_date"), with_time=False)),
+        ("Document mailed", document_name),
+        ("Pages", f"{letter.get('page_count')}, {'color' if letter.get('color') else 'black and white'}, "
+                  f"{'double-sided' if letter.get('double_sided') else 'single-sided'}"),
+        ("Cost", f"${cost:.2f}" if cost is not None else None),
+        ("DocuPost letter ID", letter.get("dashboard_id")),
+    ]
+    table = "".join(f"<tr><td>{esc(k)}</td><td>{esc(str(v))}</td></tr>" for k, v in rows if v)
+    who = ", ".join(x for x in (resident_name, f"Unit {unit}" if unit else "", property_name) if x)
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Certified Mail Record</title><style>
+@page {{ size: Letter; margin: 0 }} * {{ box-sizing: border-box }}
+body {{ margin: 0; padding: .8in .85in; font: 11pt/1.5 'Segoe UI', Arial, 'Liberation Sans', sans-serif; color: #1c2430 }}
+h1 {{ font-size: 21pt; line-height: 1.2; margin: 0 0 4px; font-weight: 600 }} .who {{ color: #55606e; margin: 0 0 26px }}
+.trk {{ border: 1.5px solid #1c2430; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 28px }}
+.trk a {{ font-size: 17pt; font-weight: 600; color: #1c2430; text-decoration: none }}
+.lbl {{ color: #55606e; font-size: 9.5pt; font-weight: 400 }} .st {{ text-align: right; font-weight: 600; font-size: 13pt }}
+.two {{ display: grid; grid-template-columns: 1fr 1fr; gap: 32px; margin-bottom: 28px }} h2 {{ font-size: 11pt; margin: 0 0 4px; font-weight: 600 }}
+table {{ width: 100%; border-collapse: collapse }} td {{ padding: 8px 0; border-top: 1px solid #d5dae1; vertical-align: top }}
+td:first-child {{ width: 38%; color: #55606e }} tr:last-child td {{ border-bottom: 1px solid #d5dae1 }}
+.foot {{ margin-top: 26px; color: #55606e; font-size: 9pt }}
+</style><body><h1>Certified Mail Record</h1><p class="who">{esc(who)}</p>
+<div class="trk"><div><div class="lbl">USPS tracking number</div><a href="https://tools.usps.com/go/TrackConfirmAction?tLabels={tracking}">{tracking}</a></div>
+<div class="st"><div class="lbl">Status when saved</div>{esc(status)}</div></div>
+<div class="two"><div><h2>Mailed to</h2>{address(letter.get('to') or {})}</div><div><h2>Mailed from</h2>{address(letter.get('from') or {})}</div></div>
+<table>{table}</table>
+<p class="foot">Created {stamp(now or datetime.now(timezone.utc))} from DocuPost's record of this letter.</p></body></html>"""
+
+
+def write_mail_record_pdf(pw, letter: dict, out_dir: Path, **fields) -> Path:
+    """Render the record to out_dir/CERT_FILENAME. Uses its own headless
+    browser, so it works from a headed run and never touches ResMan's page."""
+    path = out_dir / CERT_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    browser = pw.chromium.launch(headless=True)
+    try:
+        page = browser.new_page()
+        page.set_content(build_mail_record_html(letter, **fields))
+        page.pdf(path=str(path), format="Letter", print_background=True)
     finally:
-        try:
-            context.close()
-        except Exception:
-            pass
+        browser.close()
+    log(f"Saved Certified Mail Record: {path}")
+    return path
 
 
 # ------------------------------ Runner main --------------------------------
@@ -2449,9 +2413,9 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
         # ============================================================
         # NEW FLOW ORDER (2026-08-04):
         #   1. Docupost sendletter (needs merged PDF only, NOT gated on email)
-        #   2. Cert screenshot from Docupost dashboard
+        #   2. Tracking # + Certified Mail Record from Docupost's API
         #   3. API-upload merged PDF to /Move-Out Docs   (HARD-FAIL)
-        #   4. API-upload cert PNG   to /Move-Out Docs   (soft-fail)
+        #   4. API-upload mail record to /Move-Out Docs  (HARD-FAIL)
         #   5. Resident email: open dialog, attach merged PDF via
         #      'Add > Add from computer' (nested modal), click Send
         #   6. Comm Log verify
@@ -2530,49 +2494,31 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             log("Docupost skipped: docupost.enabled=false in payload.")
             result["docupost"] = {"skipped": "disabled_in_payload"}
 
-        # ------- Step 2: Mail certification screenshot from Docupost dashboard -------
+        # ------- Step 2: Tracking # + Certified Mail Record from Docupost's API -------
         # The certified letter is already mailed at this point (irreversible).
-        # If the cert screenshot or its upload cannot be produced, treat it as
-        # a hard error so n8n alerts a human — the run must not report success
+        # If the tracking # or the record cannot be produced, treat it as a
+        # hard error so n8n alerts a human — the run must not report success
         # when the audit trail is incomplete.
         cert_path_actual: Path | None = None
         cert_tracking: str | None = None
         letter_id = (result["docupost"] or {}).get("letterId")
         if letter_id:
-            web_user, web_pass = _load_docupost_web_creds()
-            if not (web_user and web_pass):
+            dp_token = _load_docupost_send_token()
+            if not dp_token:
                 raise RuntimeError(
-                    "Docupost letter was mailed but cert screenshot cannot be "
-                    "captured: DOCUPOST_WEB_USER/PASS not set (env or "
-                    "Cardentials.txt). Resolve creds and resume manually."
+                    f"Docupost letter {letter_id} was mailed but its tracking # cannot be "
+                    "looked up: DOCUPOST_TOKEN not set (env or Cardentials.txt)."
                 )
-            cert_path_actual, cert_tracking = capture_docupost_certification(
-                browser=browser,
-                letter_id=letter_id,
-                out_dir=out_dir,
-                web_user=web_user,
-                web_pass=web_pass,
+            letter = wait_for_docupost_tracking(letter_id, dp_token)
+            check_letter_recipient(letter, resident_name)
+            cert_tracking = letter["delivery"]["tracking_number"]
+            cert_path_actual = write_mail_record_pdf(
+                pw, letter, out_dir,
+                resident_name=resident_name,
+                unit=result["resident"]["unit"] or "",
+                property_name=prop_name,
+                document_name=combined.name if combined else "",
             )
-            if not (cert_path_actual and cert_path_actual.exists()):
-                raise RuntimeError(
-                    f"Docupost letter {letter_id} was mailed but the "
-                    "certification screenshot was not saved. Resolve manually."
-                )
-            # The screenshot alone is NOT a valid audit trail — if Docupost
-            # was still in 'Preparing' when the poll window closed, the PNG
-            # shows no tracking # and n8n would otherwise report success
-            # silently. Hard-fail so a human reruns once Docupost has moved
-            # the letter to 'On the way'. See `capture_docupost_certification`
-            # docstring for the 2026-10-13 incident this guards against.
-            if not cert_tracking:
-                raise RuntimeError(
-                    f"Docupost letter {letter_id} was mailed but no USPS "
-                    f"tracking # appeared on the dashboard within the poll "
-                    f"window. The letter is likely still in 'Preparing' on "
-                    f"Docupost's side — check "
-                    f"https://app.docupost.com/letter/{letter_id} and resume "
-                    f"this run once tracking is visible."
-                )
 
         # ------- Step 3: API-upload merged PDF (HARD-FAIL) -------
         # Merged PDF must be in ResMan Documents so residents/staff can
@@ -2595,13 +2541,13 @@ def run(payload: dict, send: bool, headless: bool, resume: bool = False) -> dict
             merged_doc_id = resp.get("documentId")
             result["docs"]["combinedPdfDocumentId"] = merged_doc_id
 
-        # ------- Step 4: API-upload cert PNG (HARD-FAIL) -------
+        # ------- Step 4: API-upload Certified Mail Record (HARD-FAIL) -------
         cert_uploaded = False
         cert_doc_id: str | None = None
         if cert_path_actual and cert_path_actual.exists():
             if not oid or not property_id:
                 raise RuntimeError(
-                    f"Cannot API-upload cert PNG: missing oid={oid!r} or propertyId={property_id!r}"
+                    f"Cannot API-upload mail record: missing oid={oid!r} or propertyId={property_id!r}"
                 )
             resp = upload_document_via_api(
                 cert_path_actual, object_id=oid, property_id=property_id,
